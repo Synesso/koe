@@ -38,6 +38,16 @@ impl Person {
 }
 
 const QUIT_CONFIRMATION_WINDOW: Duration = Duration::from_secs(2);
+/// Coalesces rapid timeline navigation so we issue at most one thread
+/// fetch per selection that sticks for this long. The user's working
+/// expectation was "microseconds"; human keypresses are milliseconds
+/// apart, so 150ms is the smallest window that actually coalesces
+/// j/k spam. Tune freely.
+const THREAD_LOAD_DEBOUNCE: Duration = Duration::from_millis(150);
+/// Number of items moved by Ctrl+B / Ctrl+G page navigation. Fixed
+/// rather than tied to the rendered viewport because the App layer
+/// does not know the current list height.
+const PAGE_SIZE: isize = 10;
 
 #[derive(Debug)]
 pub enum AppCommand {
@@ -45,6 +55,14 @@ pub enum AppCommand {
     Refresh,
     Publish(String),
     SetFollowing(Vec<String>),
+    LoadThread(Vec<String>),
+}
+
+#[derive(Debug)]
+struct PendingThreadLoad {
+    requested_at: Instant,
+    selected_note_id: String,
+    missing_event_ids: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -233,6 +251,8 @@ pub struct App {
     unread_only: bool,
     help_overlay_visible: bool,
     pending_quit_at: Option<Instant>,
+    pending_thread_load: Option<PendingThreadLoad>,
+    last_thread_load_for: Option<String>,
     should_quit: bool,
     status: String,
     pub public_key: Option<String>,
@@ -269,6 +289,8 @@ impl App {
             unread_only: false,
             help_overlay_visible: false,
             pending_quit_at: None,
+            pending_thread_load: None,
+            last_thread_load_for: None,
             should_quit: false,
             status: String::from("Ready."),
             public_key: None,
@@ -435,6 +457,7 @@ impl App {
                 for note in notes {
                     self.upsert_note(note);
                 }
+                self.refresh_pending_thread_load();
                 if !self.quit_confirmation_active() {
                     self.status = format!(
                         "Loaded {} notes across {} relay{}.",
@@ -458,6 +481,7 @@ impl App {
             }
             NetworkEvent::Note(note) => {
                 self.upsert_note(note);
+                self.refresh_pending_thread_load();
             }
             NetworkEvent::Published => {
                 if !self.quit_confirmation_active() {
@@ -487,7 +511,16 @@ impl App {
         }
     }
 
+    /// Shorten an author label for display.
+    ///
+    /// We only truncate when the value looks like a bech32 npub fallback
+    /// (i.e. no human-readable display name was available). Real display
+    /// names are returned untouched so the renderer can let them extend
+    /// to the column width and ratatui can clip at the cell boundary.
     pub fn truncate_author(author: &str) -> String {
+        if !author.starts_with("npub") {
+            return author.to_owned();
+        }
         let mut chars = author.chars();
         let prefix: String = chars.by_ref().take(12).collect();
         if chars.next().is_some() {
@@ -581,6 +614,20 @@ impl App {
     }
 
     fn handle_people_key(&mut self, key: KeyEvent) -> Option<AppCommand> {
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('b') => {
+                    self.move_people_selection(-PAGE_SIZE);
+                    return None;
+                }
+                KeyCode::Char('g') => {
+                    self.move_people_selection(PAGE_SIZE);
+                    return None;
+                }
+                _ => {}
+            }
+        }
+
         match key.code {
             KeyCode::Char('q') => self.request_quit(),
             KeyCode::Esc | KeyCode::Char('u') => {
@@ -659,6 +706,20 @@ impl App {
     }
 
     fn handle_timeline_key(&mut self, key: KeyEvent) -> Option<AppCommand> {
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('b') => {
+                    self.move_selection(-PAGE_SIZE);
+                    return None;
+                }
+                KeyCode::Char('g') => {
+                    self.move_selection(PAGE_SIZE);
+                    return None;
+                }
+                _ => {}
+            }
+        }
+
         match key.code {
             KeyCode::Char('q') => self.request_quit(),
             KeyCode::Down | KeyCode::Char('j') => {
@@ -803,6 +864,64 @@ impl App {
 
     fn remember_selected_note(&mut self) {
         self.selected_note_id = self.selected_note().map(|note| note.id.clone());
+        self.refresh_pending_thread_load();
+    }
+
+    /// Recompute the missing-parent set for the currently selected note.
+    /// Cheap and synchronous: navigation keys never wait on this.
+    fn refresh_pending_thread_load(&mut self) {
+        let Some(note) = self.selected_note() else {
+            self.pending_thread_load = None;
+            return;
+        };
+
+        let mut missing: Vec<String> = Vec::new();
+        if let Some(reply_to) = note.reply_to_id.as_deref()
+            && !self.notes.iter().any(|other| other.id == reply_to)
+        {
+            missing.push(reply_to.to_string());
+        }
+        if let Some(root) = note.thread_root_id.as_deref()
+            && !self.notes.iter().any(|other| other.id == root)
+            && !missing.iter().any(|id| id == root)
+        {
+            missing.push(root.to_string());
+        }
+
+        if missing.is_empty() {
+            self.pending_thread_load = None;
+            return;
+        }
+
+        let selected_id = note.id.clone();
+        if self.last_thread_load_for.as_ref() == Some(&selected_id) {
+            // Already dispatched a load for this exact note; don't loop.
+            self.pending_thread_load = None;
+            return;
+        }
+
+        self.pending_thread_load = Some(PendingThreadLoad {
+            requested_at: Instant::now(),
+            selected_note_id: selected_id,
+            missing_event_ids: missing,
+        });
+    }
+
+    /// Drain a debounced thread-load request when its window has elapsed.
+    /// Called from the main loop tick; selection changes inside the
+    /// debounce window simply replace the pending request, so the
+    /// previously-selected thread never reaches the network.
+    pub fn take_due_thread_load(&mut self) -> Option<AppCommand> {
+        let due = self
+            .pending_thread_load
+            .as_ref()
+            .is_some_and(|pending| pending.requested_at.elapsed() >= THREAD_LOAD_DEBOUNCE);
+        if !due {
+            return None;
+        }
+        let load = self.pending_thread_load.take()?;
+        self.last_thread_load_for = Some(load.selected_note_id);
+        Some(AppCommand::LoadThread(load.missing_event_ids))
     }
 
     fn clamp_people_selection(&mut self) {
@@ -1150,4 +1269,29 @@ fn sort_people(people: &mut [Person]) {
             .cmp(&right.label().to_ascii_lowercase())
             .then_with(|| left.pubkey.cmp(&right.pubkey))
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::App;
+
+    #[test]
+    fn truncate_author_shortens_npub_fallback() {
+        let npub = "npub1abcdefghijklmnopqrstuvwxyz0123456789";
+        assert_eq!(App::truncate_author(npub), "npub1abcdefg...");
+    }
+
+    #[test]
+    fn truncate_author_leaves_display_name_intact() {
+        let name = "Satoshi Nakamoto with a very long display name";
+        assert_eq!(App::truncate_author(name), name);
+    }
+
+    #[test]
+    fn truncate_author_returns_short_npub_unchanged() {
+        // Implausibly short, but still npub-prefixed: under the 12-char
+        // window so we shouldn't append the ellipsis.
+        let short = "npub1abc";
+        assert_eq!(App::truncate_author(short), short);
+    }
 }

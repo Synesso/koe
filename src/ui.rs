@@ -499,6 +499,10 @@ fn render_help_overlay(frame: &mut Frame, area: Rect) {
             "g / G           Jump to first or last note",
             Style::default().fg(TEXT),
         ),
+        Line::styled(
+            "Ctrl+B / Ctrl+G Page up / page down",
+            Style::default().fg(TEXT),
+        ),
         Line::styled("p               Open composer", Style::default().fg(TEXT)),
         Line::styled(
             "h               Toggle followed-authors-only filter",
@@ -554,6 +558,10 @@ fn render_help_overlay(frame: &mut Frame, area: Rect) {
         Line::styled("j/k or up/down  Move selection", Style::default().fg(TEXT)),
         Line::styled(
             "g / G           Jump to first or last person",
+            Style::default().fg(TEXT),
+        ),
+        Line::styled(
+            "Ctrl+B / Ctrl+G Page up / page down",
             Style::default().fg(TEXT),
         ),
         Line::styled(

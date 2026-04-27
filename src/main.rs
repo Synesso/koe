@@ -78,34 +78,16 @@ async fn main() -> Result<()> {
             match event::read()? {
                 Event::Key(key) => {
                     if let Some(command) = app.handle_key_event(key) {
-                        match command {
-                            AppCommand::LaunchNetwork(config) => {
-                                if let Some(active_network) = network.take() {
-                                    active_network.shutdown().await;
-                                }
-                                network = Some(NetworkHandle::spawn(config, event_tx.clone()));
-                            }
-                            AppCommand::Refresh => {
-                                if let Some(active_network) = &network {
-                                    active_network.refresh();
-                                }
-                            }
-                            AppCommand::Publish(text) => {
-                                if let Some(active_network) = &network {
-                                    active_network.publish(text);
-                                }
-                            }
-                            AppCommand::SetFollowing(pubkeys) => {
-                                if let Some(active_network) = &network {
-                                    active_network.set_following(pubkeys);
-                                }
-                            }
-                        }
+                        dispatch_command(command, &mut network, &event_tx).await;
                     }
                 }
                 Event::Resize(_, _) => {}
                 _ => {}
             }
+        }
+
+        if let Some(command) = app.take_due_thread_load() {
+            dispatch_command(command, &mut network, &event_tx).await;
         }
     }
 
@@ -114,4 +96,39 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+async fn dispatch_command(
+    command: AppCommand,
+    network: &mut Option<NetworkHandle>,
+    event_tx: &mpsc::UnboundedSender<app::NetworkEvent>,
+) {
+    match command {
+        AppCommand::LaunchNetwork(config) => {
+            if let Some(active_network) = network.take() {
+                active_network.shutdown().await;
+            }
+            *network = Some(NetworkHandle::spawn(config, event_tx.clone()));
+        }
+        AppCommand::Refresh => {
+            if let Some(active_network) = network.as_ref() {
+                active_network.refresh();
+            }
+        }
+        AppCommand::Publish(text) => {
+            if let Some(active_network) = network.as_ref() {
+                active_network.publish(text);
+            }
+        }
+        AppCommand::SetFollowing(pubkeys) => {
+            if let Some(active_network) = network.as_ref() {
+                active_network.set_following(pubkeys);
+            }
+        }
+        AppCommand::LoadThread(ids) => {
+            if let Some(active_network) = network.as_ref() {
+                active_network.load_thread(ids);
+            }
+        }
+    }
 }

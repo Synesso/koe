@@ -16,6 +16,7 @@ enum NetworkCommand {
     Refresh,
     Publish(String),
     SetFollowing(Vec<String>),
+    LoadThread(Vec<String>),
     Shutdown,
 }
 
@@ -43,6 +44,15 @@ impl NetworkHandle {
 
     pub fn set_following(&self, pubkeys: Vec<String>) {
         let _ = self.command_tx.send(NetworkCommand::SetFollowing(pubkeys));
+    }
+
+    /// Request a thread fetch. The network task aborts any prior
+    /// in-flight thread fetch before starting this one, so navigating
+    /// to a different thread cancels stale work.
+    pub fn load_thread(&self, missing_event_ids: Vec<String>) {
+        let _ = self
+            .command_tx
+            .send(NetworkCommand::LoadThread(missing_event_ids));
     }
 
     pub async fn shutdown(self) {
@@ -77,6 +87,12 @@ async fn run_network(
 
     let mut notifications = client.notifications();
     client.connect().await;
+
+    // Tracks the in-flight ad-hoc thread fetch so a new request can
+    // abort the previous one. We never join the prior handle: aborting
+    // is enough because the spawned task only sends events back through
+    // event_tx.
+    let mut current_thread_load: Option<tokio::task::AbortHandle> = None;
 
     let _ = event_tx.send(NetworkEvent::Identity {
         public_key: my_public_key.to_bech32()?,
@@ -156,7 +172,52 @@ async fn run_network(
                             }
                         }
                     }
+                    Some(NetworkCommand::LoadThread(ids)) => {
+                        if let Some(handle) = current_thread_load.take() {
+                            handle.abort();
+                        }
+                        let event_ids: Vec<EventId> = ids
+                            .iter()
+                            .filter_map(|id| EventId::parse(id).ok())
+                            .collect();
+                        if event_ids.is_empty() {
+                            continue;
+                        }
+                        let client_clone = client.clone();
+                        let tx = event_tx.clone();
+                        let names_snapshot = known_names.clone();
+                        let pk = my_public_key;
+                        let join = tokio::spawn(async move {
+                            let filter = Filter::new().ids(event_ids);
+                            match client_clone
+                                .fetch_events(filter, Duration::from_secs(8))
+                                .await
+                            {
+                                Ok(events) => {
+                                    for event in events {
+                                        if event.kind != Kind::TextNote {
+                                            continue;
+                                        }
+                                        if let Ok(Some(note)) =
+                                            note_from_event(&event, pk, &names_snapshot)
+                                        {
+                                            let _ = tx.send(NetworkEvent::Note(note));
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    let _ = tx.send(NetworkEvent::Error(format!(
+                                        "thread load failed: {error}"
+                                    )));
+                                }
+                            }
+                        });
+                        current_thread_load = Some(join.abort_handle());
+                    }
                     Some(NetworkCommand::Shutdown) | None => {
+                        if let Some(handle) = current_thread_load.take() {
+                            handle.abort();
+                        }
                         client.shutdown().await;
                         break;
                     }
